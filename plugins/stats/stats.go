@@ -83,11 +83,11 @@ func Percentile(input stats.Float64Data, percent float64) (percentile float64, e
 // PluginInit initialize this plugin
 func (p *statsPlugin) PluginInit(commander *cmd.Cmd, _ *internal.Context) error {
 
-	commander.Add(cmd.Command{"stats",
-		`
+	commander.AddSession(cmd.SessionCommand{Name: "stats",
+		Help: `
                 stats {count|sort|min|max|mean|median|sum|variance|std|pN} value...
                 `,
-		func(line string) (stop bool) {
+		Call: func(s *cmd.Session, line string) (stop bool) {
 			var res float64
 			var err error
 
@@ -152,9 +152,9 @@ func (p *statsPlugin) PluginInit(commander *cmd.Cmd, _ *internal.Context) error 
 						ssort[i] = floatString(v)
 					}
 					sres := strings.Join(ssort, " ")
-					commander.SetVar("error", "")
-					commander.SetVar("result", sres)
-					if !commander.SilentResult() {
+					s.SetVar("error", "")
+					s.SetVar("result", sres)
+					if !s.SilentResult() {
 						fmt.Println(sres)
 					}
 					return
@@ -208,22 +208,22 @@ func (p *statsPlugin) PluginInit(commander *cmd.Cmd, _ *internal.Context) error 
 			}
 
 			if err != nil {
-				commander.SetVar("error", err)
-				commander.SetVar("result", "0")
+				s.SetVar("error", err)
+				s.SetVar("result", "0")
 				fmt.Println(err)
 			} else {
 				sres := floatString(res)
-				if !commander.SilentResult() {
+				if !s.SilentResult() {
 					fmt.Println(sres)
 				}
 
-				commander.SetVar("error", "")
-				commander.SetVar("result", sres)
+				s.SetVar("error", "")
+				s.SetVar("result", sres)
 			}
 
 			return
 		},
-		nil})
+	})
 
 	return nil
 }

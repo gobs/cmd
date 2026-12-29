@@ -131,27 +131,27 @@ func merge_array(dst array_type, src interface{}) array_type {
 // PluginInit initialize this plugin
 func (p *jsonPlugin) PluginInit(commander *cmd.Cmd, _ *internal.Context) error {
 
-	setError := func(err interface{}) {
+	setError := func(s *cmd.Session, err interface{}) {
 		fmt.Println(err)
-		commander.SetVar("error", err)
+		s.SetVar("error", err)
 	}
 
-	setJson := func(v interface{}) {
-		commander.SetVar("json", StringJson(v, true))
-		commander.SetVar("error", "")
+	setJson := func(s *cmd.Session, v interface{}) {
+		s.SetVar("json", StringJson(v, true))
+		s.SetVar("error", "")
 
-		if !commander.SilentResult() {
+		if !s.SilentResult() {
 			PrintJson(v)
 		}
 	}
 
-	commander.Add(cmd.Command{"json",
-		`
+	commander.AddSession(cmd.SessionCommand{Name: "json",
+		Help: `
                 json field1=value1 field2=value2...       // json object
                 json {"name1":"value1", "name2":"value2"}
                 json [value1, value2...]
                 json -a|--array value1 value2 value3`,
-		func(line string) (stop bool) {
+		Call: func(s *cmd.Session, line string) (stop bool) {
 			var res interface{}
 			var ares []interface{}
 
@@ -173,7 +173,7 @@ func (p *jsonPlugin) PluginInit(commander *cmd.Cmd, _ *internal.Context) error {
 					case map_type:
 						src, err := jbody.Map()
 						if err != nil {
-							setError(fmt.Errorf("merge source should be a map"))
+							setError(s, fmt.Errorf("merge source should be a map"))
 							return
 						}
 						res = merge_maps(v, src)
@@ -189,7 +189,7 @@ func (p *jsonPlugin) PluginInit(commander *cmd.Cmd, _ *internal.Context) error {
 						name, svalue := matches[1], matches[3]
 						value, err := parseValue(svalue)
 						if err != nil {
-							setError(err)
+							setError(s, err)
 							return
 						}
 
@@ -206,7 +206,7 @@ func (p *jsonPlugin) PluginInit(commander *cmd.Cmd, _ *internal.Context) error {
 							res = merge_array(v, mval)
 						}
 					} else {
-						setError(fmt.Errorf("invalid name=value pair: %v", args[0]))
+						setError(s, fmt.Errorf("invalid name=value pair: %v", args[0]))
 						return
 					}
 
@@ -225,18 +225,18 @@ func (p *jsonPlugin) PluginInit(commander *cmd.Cmd, _ *internal.Context) error {
 			}
 
 			if ares == nil {
-				setJson(res)
+				setJson(s, res)
 			} else {
-				setJson(ares)
+				setJson(s, ares)
 			}
 			return
 		},
-		nil})
+	})
 
-	commander.Add(cmd.Command{
-		"jsonpath",
-		`jsonpath [-v] [-e] [-c] path {json}`,
-		func(line string) (stop bool) {
+	commander.AddSession(cmd.SessionCommand{
+		Name: "jsonpath",
+		Help: `jsonpath [-v] [-e] [-c] path {json}`,
+		Call: func(s *cmd.Session, line string) (stop bool) {
 			var joptions jsonpath.ProcessOptions
 			var verbose bool
 
@@ -256,7 +256,7 @@ func (p *jsonPlugin) PluginInit(commander *cmd.Cmd, _ *internal.Context) error {
 
 			parts := args.GetArgsN(line, 2)
 			if len(parts) != 2 {
-				setError("invalid-usage")
+				setError(s, "invalid-usage")
 				return
 			}
 
@@ -267,13 +267,13 @@ func (p *jsonPlugin) PluginInit(commander *cmd.Cmd, _ *internal.Context) error {
 
 			jbody, err := simplejson.LoadString(parts[1])
 			if err != nil {
-				setError(err)
+				setError(s, err)
 				return
 			}
 
 			jp := jsonpath.NewProcessor()
 			if !jp.Parse(path) {
-				setError(fmt.Errorf("failed to parse %q", path))
+				setError(s, fmt.Errorf("failed to parse %q", path))
 				return // syntax error
 			}
 
@@ -285,10 +285,10 @@ func (p *jsonPlugin) PluginInit(commander *cmd.Cmd, _ *internal.Context) error {
 			}
 
 			res := jp.Process(jbody, joptions)
-			setJson(res)
+			setJson(s, res)
 			return
 		},
-		nil})
+	})
 
 	commander.Add(cmd.Command{
 		"format",

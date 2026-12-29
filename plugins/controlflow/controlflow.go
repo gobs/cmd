@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gobs/args"
@@ -25,18 +26,17 @@ type controlFlow struct {
 	cmd.Plugin
 
 	cmd *cmd.Cmd
-	ctx *internal.Context
+	ctx *internal.Context // context of the main session (only for the completers)
 
-	_oneCmd    func(string) bool
+	_oneCmd    func(*cmd.Session, string) bool
 	_help      func(string) bool
 	_interrupt func(os.Signal) bool
 
 	functions map[string][]string
 
-	interruptCount int
-	inLoop         bool
+	loops atomic.Int32 // number of active loops, in all sessions
 
-	sync.RWMutex
+	sync.RWMutex // protects functions
 }
 
 type loop struct {
@@ -69,18 +69,6 @@ func (l *loop) Next() bool {
 	return true
 }
 
-func (l *loop) First() bool {
-	return l.Index == l.start
-}
-
-func (l *loop) Last() bool {
-	return l.Index == l.end
-}
-
-func (l *loop) Reset() {
-	l.Index = 0
-}
-
 func parseWait(line string) (wait time.Duration) {
 	w, err := strconv.Atoi(line)
 	if err == nil {
@@ -96,17 +84,44 @@ var (
 	Plugin = &controlFlow{}
 
 	reArg       = regexp.MustCompile(`\$(\w+|\(\w+\)|\(env.\w+\)|[\*#]|\([\*#]\))`) // $var or $(var)
-	reVarAssign = regexp.MustCompile(`([\d\w]+)(=(.*))`)                            // name=value
+	reVarAssign = regexp.MustCompile(`(?s)^(\w+)=(.*)$`)                            // name=value
 )
 
 func (cf *controlFlow) functionNames() (names []string, max int) {
-	for name, _ := range cf.functions {
+	cf.RLock()
+	defer cf.RUnlock()
+
+	for name := range cf.functions {
 		names = append(names, name)
 		if len(name) > max {
 			max = len(name)
 		}
 	}
 	sort.Strings(names)
+	return
+}
+
+func (cf *controlFlow) getFunction(name string) (body []string, ok bool) {
+	cf.RLock()
+	defer cf.RUnlock()
+
+	body, ok = cf.functions[name]
+	return
+}
+
+func (cf *controlFlow) setFunction(name string, body []string) {
+	cf.Lock()
+	defer cf.Unlock()
+
+	cf.functions[name] = body
+}
+
+func (cf *controlFlow) deleteFunction(name string) (ok bool) {
+	cf.Lock()
+	defer cf.Unlock()
+
+	_, ok = cf.functions[name]
+	delete(cf.functions, name)
 	return
 }
 
@@ -125,7 +140,7 @@ func (cf *controlFlow) sleepInterrupted(wait time.Duration) bool {
 	return cf.cmd.Interrupted()
 }
 
-func (cf *controlFlow) command_function(line string) (stop bool) {
+func (cf *controlFlow) command_function(s *cmd.Session, line string) (stop bool) {
 	// function
 	if line == "" {
 		names, _ := cf.functionNames()
@@ -145,7 +160,7 @@ func (cf *controlFlow) command_function(line string) (stop bool) {
 	// function name
 	if len(parts) == 1 {
 		fn := parts[0]
-		body, ok := cf.functions[fn]
+		body, ok := cf.getFunction(fn)
 		if !ok {
 			fmt.Println("no function", fn)
 		} else {
@@ -161,8 +176,7 @@ func (cf *controlFlow) command_function(line string) (stop bool) {
 	// function name body
 	fname, body := parts[0], strings.TrimSpace(parts[1])
 	if body == "--delete" {
-		if _, ok := cf.functions[fname]; ok {
-			delete(cf.functions, fname)
+		if cf.deleteFunction(fname) {
 			fmt.Println("function", fname, "deleted")
 		} else {
 			fmt.Println("no function", fname)
@@ -171,13 +185,13 @@ func (cf *controlFlow) command_function(line string) (stop bool) {
 		return
 	}
 
-	lines, _, err := cf.ctx.ReadBlock(body, "", cf.cmd.ContinuationPrompt)
+	lines, _, err := s.Context().ReadBlock(body, "", cf.cmd.ContinuationPrompt)
 	if err != nil {
 		fmt.Println(err)
 		return true
 	}
 
-	cf.functions[fname] = lines
+	cf.setFunction(fname, lines)
 	return
 }
 
@@ -191,10 +205,10 @@ const (
 	opDecr
 )
 
-func (cf *controlFlow) command_variable(aline string) (stop bool) {
+func (cf *controlFlow) command_variable(s *cmd.Session, aline string) (stop bool) {
 	options, line := args.GetOptions(aline)
 
-	var scope internal.Scope
+	scope := internal.InvalidScope // not specified: same as local
 	var op = opSet
 
 	for _, opt := range options {
@@ -215,7 +229,7 @@ func (cf *controlFlow) command_variable(aline string) (stop bool) {
 			op = opDecr
 
 		default:
-			fmt.Printf("invalid option -%v in %q\n", op, aline)
+			fmt.Printf("invalid option %v in %q\n", opt, aline)
 			return
 		}
 	}
@@ -227,7 +241,7 @@ func (cf *controlFlow) command_variable(aline string) (stop bool) {
 			return
 		}
 
-		for _, kv := range sortedmap.AsSortedMap(cf.ctx.GetAllVars()) {
+		for _, kv := range sortedmap.AsSortedMap(s.Context().GetAllVars()) {
 			fmt.Println(" ", kv)
 		}
 
@@ -238,7 +252,10 @@ func (cf *controlFlow) command_variable(aline string) (stop bool) {
 	if len(parts) == 1 {            // see if it's name=value
 		matches := reVarAssign.FindStringSubmatch(line)
 		if len(matches) > 0 { // [name=var name =var var]
-			parts = []string{matches[1], matches[3]}
+			parts = []string{matches[1], matches[2]}
+		} else if strings.Contains(line, "=") {
+			fmt.Printf("invalid variable name in %q\n", line)
+			return
 		}
 	}
 
@@ -247,19 +264,19 @@ func (cf *controlFlow) command_variable(aline string) (stop bool) {
 	// var name value
 	if len(parts) == 2 {
 		if op != opSet {
-			fmt.Println("invalid option with name and value in %q\n", aline)
+			fmt.Printf("invalid option with name and value in %q\n", aline)
 			return
 		}
 
 		var oldv interface{} = cmd.NoVar
-		if cur, ok := cf.ctx.GetVar(name); ok {
+		if cur, ok := s.Context().GetVar(name); ok {
 			oldv = cur
 		}
 
 		if newv := cf.cmd.OnChange(name, oldv, parts[1]); newv == cmd.NoVar {
-			cf.ctx.UnsetVar(name, scope)
+			s.Context().UnsetVar(name, scope)
 		} else {
-			cf.ctx.SetVar(name, newv, scope)
+			s.Context().SetVar(name, newv, scope)
 		}
 		return
 	}
@@ -268,26 +285,28 @@ func (cf *controlFlow) command_variable(aline string) (stop bool) {
 	switch op {
 	case opRemove:
 		var oldv interface{} = cmd.NoVar
-		if cur, ok := cf.ctx.GetVar(name); ok {
+		if cur, ok := s.Context().GetVar(name); ok {
 			oldv = cur
 		}
 
 		if newv := cf.cmd.OnChange(name, oldv, cmd.NoVar); newv == cmd.NoVar {
-			cf.ctx.UnsetVar(name, scope)
+			if !s.Context().UnsetVar(name, scope) && oldv != cmd.NoVar {
+				fmt.Printf("%v is not defined in this scope (use -g for global variables)\n", name)
+			}
 		} else {
-			cf.ctx.SetVar(name, newv, scope)
+			s.Context().SetVar(name, newv, scope)
 		}
 		return
 
 	case opIncr:
-		cf.ctx.UpdateVar(name, scope, func(cur string) interface{} {
+		s.Context().UpdateVar(name, scope, func(cur string) interface{} {
 			v, _ := parseInt(cur)
 			return v + 1
 		})
 		return
 
 	case opDecr:
-		cf.ctx.UpdateVar(name, scope, func(cur string) interface{} {
+		s.Context().UpdateVar(name, scope, func(cur string) interface{} {
 			v, _ := parseInt(cur)
 			return v - 1
 		})
@@ -300,14 +319,14 @@ func (cf *controlFlow) command_variable(aline string) (stop bool) {
 		return
 	}
 
-	value, ok := cf.ctx.GetVar(name)
+	value, ok := s.Context().GetVar(name)
 	if ok {
 		fmt.Println(name, "=", value)
 	}
 	return
 }
 
-func (cf *controlFlow) command_shift(line string) (stop bool) {
+func (cf *controlFlow) command_shift(s *cmd.Session, line string) (stop bool) {
 	start := 1
 	args := args.GetArgs(line)
 	if len(args) > 1 {
@@ -324,34 +343,40 @@ func (cf *controlFlow) command_shift(line string) (stop bool) {
 		}
 	}
 
-	cf.ctx.ShiftArgs(start)
+	s.Context().ShiftArgs(start)
 	return
 }
 
-func (cf *controlFlow) expandVariables(line string) string {
+// maxExpand is the maximum depth for variables that refer to other variables
+const maxExpand = 10
+
+func (cf *controlFlow) expandVariables(s *cmd.Session, line string) string {
 	line = strings.Replace(line, "$$", "💲", -1) // replace $$ with fat $
 
-	for {
+	// The value of a variable can contain other variables, that also need to be expanded,
+	// but limit the depth since they could refer to each other.
+	for depth := 0; depth < maxExpand; depth++ {
 		// fmt.Println("before expand:", line)
 		found := false
+		before := line
 
-		line = reArg.ReplaceAllStringFunc(line, func(s string) string {
+		line = reArg.ReplaceAllStringFunc(line, func(match string) string {
 			found = true
 
 			// ReplaceAll doesn't return submatches so we need to cleanup
-			arg := strings.TrimLeft(s, "$(")
+			arg := strings.TrimLeft(match, "$(")
 			arg = strings.TrimRight(arg, ")")
 
 			if strings.HasPrefix(arg, "env.") {
 				return os.Getenv(arg[4:])
 			}
 
-			v, _ := cf.ctx.GetVar(arg)
+			v, _ := s.Context().GetVar(arg)
 			return v
 		})
 
 		// fmt.Println("after expand:", line)
-		if !found {
+		if !found || line == before {
 			break
 		}
 	}
@@ -360,7 +385,7 @@ func (cf *controlFlow) expandVariables(line string) string {
 	return line
 }
 
-func (cf *controlFlow) command_conditional(line string) (stop bool) {
+func (cf *controlFlow) command_conditional(s *cmd.Session, line string) (stop bool) {
 	negate := false
 
 	if strings.HasPrefix(line, "!") { // negate condition
@@ -385,7 +410,7 @@ func (cf *controlFlow) command_conditional(line string) (stop bool) {
 		return true
 	}
 
-	trueBlock, falseBlock, err := cf.ctx.ReadBlock(parts[1], "else", cf.cmd.ContinuationPrompt)
+	trueBlock, falseBlock, err := s.Context().ReadBlock(parts[1], "else", cf.cmd.ContinuationPrompt)
 	if err != nil {
 		fmt.Println(err)
 		return true
@@ -396,9 +421,9 @@ func (cf *controlFlow) command_conditional(line string) (stop bool) {
 	}
 
 	if res {
-		stop = cf.cmd.RunBlock("", trueBlock, nil, false)
+		stop = s.RunBlock("", trueBlock, nil, false)
 	} else {
-		stop = cf.cmd.RunBlock("", falseBlock, nil, false)
+		stop = s.RunBlock("", falseBlock, nil, false)
 	}
 
 	return
@@ -578,16 +603,18 @@ func (cf *controlFlow) evalConditional(line string) (res bool, err error) {
 }
 
 func parseInt64(v string) (int64, error) {
-	base := 10
 	if strings.HasPrefix(v, "0x") {
-		base = 16
-		v = v[2:]
-	} else if strings.HasPrefix(v, "0") {
-		base = 8
-		v = v[1:]
+		return strconv.ParseInt(v[2:], 16, 64)
 	}
 
-	return strconv.ParseInt(v, base, 64)
+	if strings.HasPrefix(v, "0") {
+		if i, err := strconv.ParseInt(v, 8, 64); err == nil {
+			return i, nil
+		}
+		// not octal (i.e. 08)
+	}
+
+	return strconv.ParseInt(v, 10, 64)
 }
 
 func parseInt(v string) (int, error) {
@@ -625,7 +652,7 @@ operators:
   re|regex|regexp expr string
   or first rest`
 
-func (cf *controlFlow) command_expression(aline string) (stop bool) {
+func (cf *controlFlow) command_expression(s *cmd.Session, aline string) (stop bool) {
 	parts := args.GetArgsN(aline, 2) // [ op, arg1 ]
 	if len(parts) != 2 {
 		fmt.Println("usage:", expr_help)
@@ -867,11 +894,11 @@ func (cf *controlFlow) command_expression(aline string) (stop bool) {
 		return
 	}
 
-	if !cf.cmd.SilentResult() {
+	if !s.SilentResult() {
 		fmt.Println(res)
 	}
 
-	cf.cmd.SetVar("result", res)
+	s.SetVar("result", res)
 	return
 }
 
@@ -901,7 +928,46 @@ func getList(line string) []interface{} {
 	return iarr
 }
 
-func (cf *controlFlow) command_repeat(line string) (stop bool) {
+// runLoop executes the block until next returns false. next should also set the loop variables.
+func (cf *controlFlow) runLoop(s *cmd.Session, block []string, wait time.Duration, count interface{}, next func() bool) (stop bool) {
+	ctx := s.Context()
+
+	ctx.PushBlockScope()
+	defer ctx.PopScope()
+
+	ctx.SetBlockVar("count", count)
+
+	ctx.Loops++
+	cf.loops.Add(1)
+
+	defer func() {
+		ctx.Loops--
+		cf.loops.Add(-1)
+	}()
+
+	for first := true; next(); first = false {
+		if wait > 0 && !first && cf.sleepInterrupted(wait) {
+			break
+		}
+
+		if s.RunBlock("", block, nil, false) {
+			if ctx.Flow == internal.FlowReturn || ctx.Flow == internal.FlowExit {
+				return true
+			}
+
+			ctx.Flow = internal.FlowNone // the loop is done, but the caller should continue
+			break
+		}
+
+		if cf.cmd.Interrupted() {
+			break
+		}
+	}
+
+	return false
+}
+
+func (cf *controlFlow) command_repeat(s *cmd.Session, line string) (stop bool) {
 	count := int64(math.MaxInt64) // almost forever
 	wait := time.Duration(0)      // no wait
 	arg := ""
@@ -922,10 +988,10 @@ func (cf *controlFlow) command_repeat(line string) (stop bool) {
 			}
 
 			if strings.HasPrefix(arg, "--count=") {
-				arg = cf.expandVariables(arg)
+				arg = cf.expandVariables(s, arg)
 				count, _ = strconv.ParseInt(arg[8:], 10, 64)
 			} else if strings.HasPrefix(arg, "--wait=") {
-				arg = cf.expandVariables(arg)
+				arg = cf.expandVariables(s, arg)
 				wait = parseWait(arg[7:])
 			} else {
 				// unknown option
@@ -937,41 +1003,25 @@ func (cf *controlFlow) command_repeat(line string) (stop bool) {
 		}
 	}
 
-	block, _, err := cf.ctx.ReadBlock(line, "", cf.cmd.ContinuationPrompt)
+	block, _, err := s.Context().ReadBlock(line, "", cf.cmd.ContinuationPrompt)
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
 
-	cf.ctx.PushScope(nil, nil)
-	cf.cmd.SetVar("count", count)
+	l := newLoop(count)
 
-	cf.Lock()
-	cf.inLoop = true
-	cf.Unlock()
-
-	for l := newLoop(count); l.Next(); {
-		if wait > 0 && !l.First() {
-			if cf.sleepInterrupted(wait) {
-				break
-			}
+	return cf.runLoop(s, block, wait, count, func() bool {
+		if !l.Next() {
+			return false
 		}
 
-		cf.cmd.SetVar("index", l.Index)
-		if cf.cmd.RunBlock("", block, nil, true) || cf.cmd.Interrupted() {
-			break
-		}
-	}
-
-	cf.Lock()
-	cf.inLoop = false
-	cf.Unlock()
-
-	cf.ctx.PopScope()
-	return
+		s.Context().SetBlockVar("index", l.Index)
+		return true
+	})
 }
 
-func (cf *controlFlow) command_foreach(line string) (stop bool) {
+func (cf *controlFlow) command_foreach(s *cmd.Session, line string) (stop bool) {
 	arg := ""
 	wait := time.Duration(0) // no wait
 
@@ -990,7 +1040,7 @@ func (cf *controlFlow) command_foreach(line string) (stop bool) {
 			}
 
 			if strings.HasPrefix(arg, "--wait=") {
-				arg = cf.expandVariables(arg)
+				arg = cf.expandVariables(s, arg)
 				wait = parseWait(arg[7:])
 			} else {
 				// unknown option
@@ -1008,30 +1058,25 @@ func (cf *controlFlow) command_foreach(line string) (stop bool) {
 		return
 	}
 
-	list, command := cf.expandVariables(parts[0]), parts[1]
+	list, command := cf.expandVariables(s, parts[0]), parts[1]
 
 	args := getList(list)
 	count := len(args)
 
-	block, _, err := cf.ctx.ReadBlock(command, "", cf.cmd.ContinuationPrompt)
+	block, _, err := s.Context().ReadBlock(command, "", cf.cmd.ContinuationPrompt)
 	if err != nil {
 		fmt.Println(err)
 		return
 	}
 
-	cf.ctx.PushScope(nil, nil)
-	cf.cmd.SetVar("count", count)
+	i := 0
 
-	cf.Lock()
-	cf.inLoop = true
-	cf.Unlock()
-
-	for i, v := range args {
-		if wait > 0 && i > 0 {
-			if cf.sleepInterrupted(wait) {
-				break
-			}
+	return cf.runLoop(s, block, wait, count, func() bool {
+		if i >= count {
+			return false
 		}
+
+		v := args[i]
 
 		// here we should convert complex types to a meaningful
 		// string representation (i.e. json)
@@ -1044,22 +1089,14 @@ func (cf *controlFlow) command_foreach(line string) (stop bool) {
 			v, _ = simplejson.DumpString(t)
 		}
 
-		cf.cmd.SetVar("index", i)
-		cf.cmd.SetVar("item", v)
-		if cf.cmd.RunBlock("", block, nil, true) || cf.cmd.Interrupted() {
-			break
-		}
-	}
-
-	cf.Lock()
-	cf.inLoop = false
-	cf.Unlock()
-
-	cf.ctx.PopScope()
-	return
+		s.Context().SetBlockVar("index", i)
+		s.Context().SetBlockVar("item", v)
+		i++
+		return true
+	})
 }
 
-func (cf *controlFlow) command_load(line string) (stop bool) {
+func (cf *controlFlow) command_load(s *cmd.Session, line string) (stop bool) {
 	if len(line) == 0 {
 		fmt.Println("missing script file")
 		return
@@ -1072,15 +1109,21 @@ func (cf *controlFlow) command_load(line string) (stop bool) {
 		return
 	}
 
-	prev := cf.ctx.ScanReader(f)
+	ctx := s.Context()
+	prev := ctx.ScanReader(f)
+	loops := ctx.Loops
+	ctx.Loops = 0
+	ctx.Funcs++ // "return" terminates the script
 
 	defer func() {
-		cf.ctx.SetScanner(prev)
+		ctx.SetScanner(prev)
+		ctx.Loops = loops
+		ctx.Funcs--
 		f.Close()
 	}()
 
 	for {
-		line, err = cf.ctx.ReadLine("load", "")
+		line, err = s.Context().ReadLine("load", "")
 		if err != nil {
 			if err != io.EOF {
 				fmt.Println(err)
@@ -1094,7 +1137,11 @@ func (cf *controlFlow) command_load(line string) (stop bool) {
 		}
 
 		// fmt.Println("load-one", line)
-		stop = cf.cmd.OneCmd(line)
+		stop = s.OneCmd(line)
+		if stop && ctx.Flow == internal.FlowReturn {
+			ctx.Flow = internal.FlowNone
+			return false
+		}
 		if stop || cf.cmd.Interrupted() {
 			break
 		}
@@ -1113,16 +1160,34 @@ func (cf *controlFlow) command_stop(string) (stop bool) {
 	return true
 }
 
+func (cf *controlFlow) command_break(s *cmd.Session, line string) (stop bool) {
+	if s.Context().Loops == 0 {
+		fmt.Println("break outside of a loop")
+		return
+	}
+
+	s.Context().Flow = internal.FlowBreak
+	return true
+}
+
+func (cf *controlFlow) command_return(s *cmd.Session, line string) (stop bool) {
+	if s.Context().Funcs == 0 {
+		fmt.Println("return outside of a function")
+		return
+	}
+
+	s.Context().Flow = internal.FlowReturn
+	return true
+}
+
 func (cf *controlFlow) help(line string) (stop bool) {
 	if line == "" {
 		cf._help(line)
 
-		if len(cf.functions) > 0 {
+		if names, max := cf.functionNames(); len(names) > 0 {
 			fmt.Println()
 			fmt.Println("Available functions:")
 			fmt.Println("================================================================")
-
-			names, max := cf.functionNames()
 
 			tp := pretty.NewTabPrinter(80 / (max + 1))
 			tp.TabWidth(max + 1)
@@ -1132,7 +1197,7 @@ func (cf *controlFlow) help(line string) (stop bool) {
 			}
 			tp.Println()
 		}
-	} else if _, ok := cf.functions[line]; ok {
+	} else if _, ok := cf.getFunction(line); ok {
 		fmt.Println(line, "is a function")
 	} else {
 		cf._help(line)
@@ -1143,6 +1208,9 @@ func (cf *controlFlow) help(line string) (stop bool) {
 
 // XXX: don't expand one-line body of "function" or "repeat"
 func canExpand(line string) bool {
+	if !strings.HasSuffix(line, "{") {
+		line = strings.TrimPrefix(line, "go ") // also for a one-line body started with "go"
+	}
 	if strings.HasPrefix(line, "function ") {
 		return false
 	}
@@ -1155,9 +1223,9 @@ func canExpand(line string) bool {
 	return true
 }
 
-func (cf *controlFlow) runFunction(line string) bool {
+func (cf *controlFlow) runFunction(s *cmd.Session, line string) bool {
 	if canExpand(line) {
-		line = cf.expandVariables(line)
+		line = cf.expandVariables(s, line)
 	}
 
 	if strings.HasPrefix(line, "@") {
@@ -1170,27 +1238,20 @@ func (cf *controlFlow) runFunction(line string) bool {
 			params = strings.TrimSpace(parts[1])
 		}
 
-		if function, ok := cf.functions[cname]; ok {
-			if cf.cmd.GetBoolVar("echo") {
+		if function, ok := cf.getFunction(cname); ok {
+			if s.GetBoolVar("echo") {
 				fmt.Println(cf.cmd.Prompt, line)
 			}
 
-			return cf.cmd.RunBlock(cname, function, args.GetArgs(params), true)
+			return s.RunBlock(cname, function, args.GetArgs(params), true)
 		}
 	}
 
-	return cf._oneCmd(line)
-}
-
-func (cf *controlFlow) loopCommand() (looping bool) {
-	cf.RLock()
-	looping = cf.inLoop
-	cf.RUnlock()
-	return
+	return cf._oneCmd(s, line)
 }
 
 func (cf *controlFlow) interruptFunction(s os.Signal) bool {
-	if s == os.Interrupt && cf.loopCommand() {
+	if s == os.Interrupt && cf.loops.Load() > 0 {
 		return false
 	}
 
@@ -1199,17 +1260,22 @@ func (cf *controlFlow) interruptFunction(s os.Signal) bool {
 
 // PluginInit initialize this plugin
 func (cf *controlFlow) PluginInit(c *cmd.Cmd, ctx *internal.Context) error {
-	if cf.cmd != nil {
+	if cf.cmd == c {
 		return nil // already initialized
+	}
+	if cf.cmd != nil { // Plugin is a singleton, but each Cmd needs its own state
+		cf = &controlFlow{}
 	}
 
 	rand.Seed(time.Now().Unix())
 
 	cf.cmd, cf.ctx = c, ctx
-	cf._oneCmd, c.OneCmd = c.OneCmd, cf.runFunction
+	cf._oneCmd, c.OneCmdSession = c.OneCmdSession, cf.runFunction
 	cf._help, c.Help = c.Help, cf.help
 	cf._interrupt, c.Interrupt = c.Interrupt, cf.interruptFunction
 	cf.functions = make(map[string][]string)
+
+	ctx.AddBlockCommands("function", "if", "foreach", "repeat")
 
 	cf.cmd.AddCompleter("function", cmd.NewWordCompleter(func() (names []string) {
 		names, _ = cf.functionNames()
@@ -1223,16 +1289,19 @@ func (cf *controlFlow) PluginInit(c *cmd.Cmd, ctx *internal.Context) error {
 		return strings.HasPrefix(l, "var ") || strings.HasPrefix(l, "set ")
 	}))
 
-	c.Add(cmd.Command{"function", `function name body`, cf.command_function, nil})
-	c.Add(cmd.Command{"var", `var [-g|--global|--parent] [-r|--remove|-u|--unset|-i|-incr|-d|--decr] name value`, cf.command_variable, nil})
-	c.Add(cmd.Command{"shift", `shift [n]`, cf.command_shift, nil})
-	c.Add(cmd.Command{"if", `if (condition) command`, cf.command_conditional, nil})
-	c.Add(cmd.Command{"expr", expr_help, cf.command_expression, nil})
-	c.Add(cmd.Command{"foreach", `foreach [--wait=duration] (items...) command`, cf.command_foreach, nil})
-	c.Add(cmd.Command{"repeat", `repeat [--count=n] [--wait=duration] [--echo] command`, cf.command_repeat, nil})
-	c.Add(cmd.Command{"load", `load script-file`, cf.command_load, nil})
-	c.Add(cmd.Command{"sleep", `sleep duration`, cf.command_sleep, nil})
-	c.Add(cmd.Command{"stop", `stop function or block`, cf.command_stop, nil})
+	c.AddSession(cmd.SessionCommand{Name: "function", Help: `function name body`, Call: cf.command_function})
+	c.AddSession(cmd.SessionCommand{Name: "var", Help: `var [-g|--global|--parent] [-r|--remove|-u|--unset|-i|-incr|-d|--decr] name value`, Call: cf.command_variable})
+	c.AddSession(cmd.SessionCommand{Name: "shift", Help: `shift [n]`, Call: cf.command_shift})
+	c.AddSession(cmd.SessionCommand{Name: "if", Help: `if (condition) command`, Call: cf.command_conditional})
+	c.AddSession(cmd.SessionCommand{Name: "expr", Help: expr_help, Call: cf.command_expression})
+	c.AddSession(cmd.SessionCommand{Name: "foreach", Help: `foreach [--wait=duration] (items...) command`, Call: cf.command_foreach})
+	c.AddSession(cmd.SessionCommand{Name: "repeat", Help: `repeat [--count=n] [--wait=duration] [--echo] command`, Call: cf.command_repeat})
+	c.AddSession(cmd.SessionCommand{Name: "load", Help: `load script-file`, Call: cf.command_load})
+	c.Add(cmd.Command{Name: "sleep", Help: `sleep duration`, Call: cf.command_sleep})
+	c.Add(cmd.Command{Name: "stop", Help: `stop function or block`, Call: cf.command_stop})
+
+	c.AddSession(cmd.SessionCommand{Name: "break", Help: `terminate the current loop`, Call: cf.command_break})
+	c.AddSession(cmd.SessionCommand{Name: "return", Help: `return from the current function (or script)`, Call: cf.command_return})
 
 	c.Commands["set"] = c.Commands["var"]
 	return nil

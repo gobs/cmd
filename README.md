@@ -90,7 +90,57 @@ To unset/remove a variable use:
     > var -rm catch
     > var --remove catch
 
-note that currently only "string" values are supported (i.e. `var x 1` is the same as `var x "1"1)
+note that currently only "string" values are supported (i.e. `var x 1` is the same as `var x "1"`)
+
+### Scope
+
+Each function call has its own variables. Blocks (`if`, `repeat`, `foreach`) don't: they use the variables
+of the function that contains them, and loops only add `index`, `count` and `item`.
+
+A variable is visible in the function that sets it and in the functions called from there. These commands
+decide where a variable is set:
+
+    var name value      # in the current function (global, if not in a function)
+    var -p name value   # in the caller of the current function (i.e. to return a value)
+    var -g name value   # global
+
+The same options are valid for `-r` (remove), `-incr` and `-decr`. Note that using `-incr` in a function,
+on a variable that is not local, creates a local copy: use `-g -incr` to change a global variable.
+
+## Leaving a function, a loop or the program
+
+    return    # leave the current function (or the current script, see load)
+    break     # leave the current loop
+    stop      # leave the innermost function or loop
+    exit      # terminate the program, from anywhere
+
+## Goroutines
+
+`go command` executes a command (or a function, or a block) in the background:
+
+    go --start 5        # or go --pool 5: run up to 5 commands at the same time
+    foreach (a b c) {
+        go process $item
+    }
+    go --wait           # wait for all commands to complete
+
+`go --wait` only works after `go --start` or `go --pool`: otherwise it prints an error and doesn't wait.
+
+Each `go` command shares the global variables, but it gets a copy of the local ones, and the variables that it
+sets are private. Use `var -g` to return a value, and `var -g -incr` to safely update a counter.
+`exit` in a `go` command only terminates that command.
+
+Application commands that use variables should be added with `AddSession`, and use the methods in `Session`
+instead of the ones in `Cmd` (that always use the variables of the main session):
+
+    commander.AddSession(cmd.SessionCommand{
+          Name: "hello",
+          Help: `say hello to $user`,
+          Call: func(s *cmd.Session, line string) (stop bool) {
+              user, _ := s.GetVar("user")
+              s.SetVar("result", "hello " + user)
+              return
+          }})
 
 Conditional flow with `if` and `else` commands:
 

@@ -19,6 +19,7 @@ import (
 	"github.com/gobs/args"
 	"github.com/gobs/cmd/internal"
 	"github.com/gobs/pretty"
+	"github.com/peterh/liner"
 	"golang.org/x/sync/errgroup"
 
 	"fmt"
@@ -26,27 +27,18 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
-
-	"log"
 )
 
 var (
-	reArg       = regexp.MustCompile(`\$(\w+|\(\w+\)|\(env.\w+\)|[\*#]|\([\*#]\))`) // $var or $(var)
-	reVarAssign = regexp.MustCompile(`([\d\w]+)(=(.*))?`)                           // name=value
-	sep         = string(0xFFFD)                                                    // unicode replacement char
-
 	// NoVar is passed to Command.OnChange to indicate that the variable is not set or needs to be deleted
 	NoVar = &struct{}{}
 )
-
-type arguments = map[string]string
 
 // This is used to describe a new command
 type Command struct {
@@ -117,6 +109,14 @@ type GoRunner interface {
 	Wait()
 }
 
+// tryRunner is implemented by the runners that can refuse a task instead of blocking.
+//
+// It's needed to run a "go" command inside another one: waiting for a free worker
+// would deadlock if all the workers are doing the same.
+type tryRunner interface {
+	TryRun(task func()) bool
+}
+
 // This is a runner where you can wait for completions of all tasks
 // with the option to specify the maximum number of tasks to run in parallel.
 type groupRunner struct {
@@ -125,7 +125,7 @@ type groupRunner struct {
 
 func GroupRunner(workers int) GoRunner {
 	b := &groupRunner{}
-	if workers >= 0 {
+	if workers > 0 { // a limit of 0 would block forever
 		b.waitGroup.SetLimit(workers)
 	}
 
@@ -139,8 +139,15 @@ func (r *groupRunner) Run(task func()) {
 	})
 }
 
+func (r *groupRunner) TryRun(task func()) bool {
+	return r.waitGroup.TryGo(func() error {
+		task()
+		return nil
+	})
+}
+
 func (r *groupRunner) Wait() {
-	log.Println("wait")
+	// log.Println("wait")
 	r.waitGroup.Wait()
 }
 
@@ -149,7 +156,8 @@ func (r *groupRunner) Wait() {
 //
 
 type pooled struct {
-	pool *pond.WorkerPool
+	pool  *pond.WorkerPool
+	tasks sync.WaitGroup
 }
 
 func PoolRunner(workers, capacity int, options ...pond.Option) GoRunner {
@@ -157,10 +165,27 @@ func PoolRunner(workers, capacity int, options ...pond.Option) GoRunner {
 }
 
 func (r *pooled) Run(task func()) {
-	r.pool.Submit(task)
+	r.tasks.Add(1)
+	r.pool.Submit(func() {
+		defer r.tasks.Done()
+		task()
+	})
+}
+
+func (r *pooled) TryRun(task func()) bool {
+	r.tasks.Add(1)
+	ok := r.pool.TrySubmit(func() {
+		defer r.tasks.Done()
+		task()
+	})
+	if !ok {
+		r.tasks.Done()
+	}
+	return ok
 }
 
 func (r *pooled) Wait() {
+	r.tasks.Wait() // running tasks can still submit new ones, so don't stop the pool yet
 	r.pool.StopAndWait()
 }
 
@@ -194,6 +219,11 @@ type Cmd struct {
 
 	// this function is called to execute one command
 	OneCmd func(string) bool
+
+	// this function is called to execute one command in a specific session.
+	// The default OneCmd calls this for the main session. Commands started with "go"
+	// are executed by calling this directly.
+	OneCmdSession func(*Session, string) bool
 
 	// this function is called if the last typed command was an empty line
 	EmptyLine func()
@@ -253,9 +283,11 @@ type Cmd struct {
 
 	runner GoRunner
 
-	interrupted bool
-	context     *internal.Context
-	stdout      *os.File // original stdout
+	interrupted  bool
+	main         *Session          // the session for the command loop
+	context      *internal.Context // same as main.ctx
+	sessionCalls map[string]func(*Session, string) bool
+	stdout       *os.File // original stdout
 	sync.RWMutex
 }
 
@@ -282,8 +314,13 @@ func (cmd *Cmd) Init(plugins ...Plugin) {
 	if cmd.PostCmd == nil {
 		cmd.PostCmd = func(line string, stop bool) bool { return stop }
 	}
-	if cmd.OneCmd == nil {
-		cmd.OneCmd = cmd.oneCmd
+	if cmd.OneCmdSession == nil {
+		if oneCmd := cmd.OneCmd; oneCmd != nil { // overridden by the application
+			cmd.OneCmdSession = func(_ *Session, line string) bool { return oneCmd(line) }
+		} else {
+			cmd.OneCmdSession = cmd.oneCmd
+		}
+		cmd.OneCmd = func(line string) bool { return cmd.OneCmdSession(cmd.main, line) }
 	}
 	if cmd.EmptyLine == nil {
 		cmd.EmptyLine = func() {}
@@ -305,19 +342,22 @@ func (cmd *Cmd) Init(plugins ...Plugin) {
 	}
 	cmd.context = internal.NewContext()
 	cmd.context.PushScope(nil, nil)
+	cmd.main = &Session{cmd: cmd, ctx: cmd.context}
 
 	cmd.stdout = os.Stdout
 
 	cmd.Commands = make(map[string]Command)
-	cmd.Add(Command{"help", `list available commands`, func(line string) bool {
+	cmd.sessionCalls = make(map[string]func(*Session, string) bool)
+	cmd.Add(Command{Name: "help", Help: `list available commands`, Call: func(line string) bool {
 		return cmd.Help(line)
-	}, nil})
-	cmd.Add(Command{"echo", `echo input line`, cmd.command_echo, nil})
-	cmd.Add(Command{"go", `go cmd: asynchronous execution of cmd, or 'go [--start [n]|--pool [w [cap]]|--wait]'`,
-		cmd.command_go, nil})
-	cmd.Add(Command{"time", `time [starttime]`, cmd.command_time, nil})
-	cmd.Add(Command{"output", `output [filename|--]`, cmd.command_output, nil})
-	cmd.Add(Command{"exit", `exit program`, cmd.command_exit, nil})
+	}})
+	cmd.Add(Command{Name: "echo", Help: `echo input line`, Call: cmd.command_echo})
+	cmd.AddSession(SessionCommand{Name: "go",
+		Help: `go cmd: asynchronous execution of cmd, or 'go [--start [n]|--pool [w [cap]]|--wait]'`,
+		Call: cmd.command_go})
+	cmd.AddSession(SessionCommand{Name: "time", Help: `time [starttime]`, Call: cmd.command_time})
+	cmd.Add(Command{Name: "output", Help: `output [filename|--]`, Call: cmd.command_output})
+	cmd.AddSession(SessionCommand{Name: "exit", Help: `exit program (or terminate the current "go" command)`, Call: cmd.command_exit})
 
 	for _, p := range plugins {
 		if err := p.PluginInit(cmd, cmd.context); err != nil {
@@ -479,6 +519,7 @@ func (cmd *Cmd) Add(command Command) {
 	}
 
 	cmd.Commands[command.Name] = command
+	delete(cmd.sessionCalls, command.Name) // see AddSession
 }
 
 // Default help command.
@@ -531,53 +572,88 @@ func (cmd *Cmd) command_echo(line string) (stop bool) {
 	return
 }
 
-func (cmd *Cmd) command_go(line string) (stop bool) {
+// parseWorkers returns the first non empty value as a positive number
+func parseWorkers(def int, values ...string) (int, error) {
+	for _, v := range values {
+		if v == "" {
+			continue
+		}
+
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return 0, fmt.Errorf("expected a positive number, got %q", v)
+		}
+		return n, nil
+	}
+
+	return def, nil
+}
+
+func (cmd *Cmd) getRunner() GoRunner {
+	cmd.RLock()
+	defer cmd.RUnlock()
+	return cmd.runner
+}
+
+func (cmd *Cmd) setRunner(r GoRunner) {
+	cmd.Lock()
+	defer cmd.Unlock()
+	cmd.runner = r
+}
+
+func (cmd *Cmd) command_go(s *Session, line string) (stop bool) {
 	if strings.HasPrefix(line, "-") {
 		// should be --start, --pool or --wait
 
+		if s.ctx.Forked() {
+			fmt.Println("go options can't be used inside a go command")
+			return
+		}
+
 		args := args.ParseArgs(line)
 
-		if v, ok := args.Options["start"]; ok {
-			max := -1
-
-			if v != "" {
-				max, _ = strconv.Atoi(v)
+		arg := func(i int) string {
+			if i < len(args.Arguments) {
+				return args.Arguments[i]
 			}
+			return ""
+		}
 
-			if len(args.Arguments) > 0 {
-				max, _ = strconv.Atoi(args.Arguments[0])
+		if v, ok := args.Options["start"]; ok {
+			max, err := parseWorkers(-1, arg(0), v)
+			if err != nil {
+				fmt.Println(err)
+				return
 			}
 
 			fmt.Println("start with", max, "workers")
-			cmd.runner = GroupRunner(max)
+			cmd.setRunner(GroupRunner(max))
 		} else if v, ok := args.Options["pool"]; ok {
-			pmax := 1
+			pmax, err := parseWorkers(1, arg(0), v)
+			if err != nil {
+				fmt.Println(err)
+				return
+			}
+
 			pcap := 10
-
-			if v != "" {
-				pmax, _ = strconv.Atoi(v)
-			}
-
-			if len(args.Arguments) > 0 {
-				pmax, _ = strconv.Atoi(args.Arguments[0])
-			}
-
-			if len(args.Arguments) > 1 {
-				pcap, _ = strconv.Atoi(args.Arguments[1])
-			} else if pcap < pmax {
+			if pcap < pmax {
 				pcap = pmax
+			}
+			if pcap, err = parseWorkers(pcap, arg(1)); err != nil {
+				fmt.Println(err)
+				return
 			}
 
 			fmt.Println("pool with", pmax, "workers", pcap, "capacity")
-			cmd.runner = PoolRunner(pmax, pcap, pond.PanicHandler(func(p any) {
-                            panic(p)
-                        }))
+			cmd.setRunner(PoolRunner(pmax, pcap, pond.PanicHandler(func(p any) {
+				panic(p)
+			})))
 		} else if _, ok := args.Options["wait"]; ok {
-			if cmd.runner == nil {
-				fmt.Println("nothing to wait on")
+			if runner := cmd.getRunner(); runner == nil {
+				fmt.Println("error: go --wait without a previous go --start or go --pool")
 			} else {
-				cmd.runner.Wait()
-				cmd.runner = nil
+				runner.Wait()
+				cmd.setRunner(nil)
 			}
 		} else {
 			fmt.Println("invalid option")
@@ -588,42 +664,71 @@ func (cmd *Cmd) command_go(line string) (stop bool) {
 
 	if strings.HasPrefix(line, "go ") {
 		fmt.Println("Don't go go me!")
-	} else if cmd.runner == nil {
-		go cmd.OneCmd(line)
+		return
+	}
+
+	// The goroutine can't share the input with this session,
+	// so if there is a block it needs to be read now.
+	var block []string
+
+	if s.ctx.StartsBlock(line) {
+		var err error
+
+		if block, err = s.ctx.ReadRawBlocks(cmd.ContinuationPrompt); err != nil {
+			fmt.Println(err)
+			return
+		}
+	}
+
+	// This also needs to be done now, to get the current value of the variables
+	child := s.fork(block)
+
+	runner := cmd.getRunner()
+	if runner == nil {
+		go child.OneCmd(line)
+		return
+	}
+
+	task := func() {
+		// fmt.Println("RUN", line)
+		child.OneCmd(line)
+	}
+
+	if try, ok := runner.(tryRunner); ok && s.ctx.Forked() {
+		if !try.TryRun(task) {
+			task() // no workers available: use the current one
+		}
 	} else {
-		cmd.runner.Run(func() {
-			fmt.Println("RUN", line)
-			cmd.OneCmd(line)
-		})
+		runner.Run(task)
 	}
 
 	return
 }
 
-func (cmd *Cmd) command_time(line string) (stop bool) {
+func (cmd *Cmd) command_time(s *Session, line string) (stop bool) {
 	if line == "-m" || line == "--milli" || line == "--millis" {
 		t := time.Now().UnixNano() / int64(time.Millisecond)
-		if !cmd.SilentResult() {
+		if !s.SilentResult() {
 			fmt.Println(t)
 		}
 
-		cmd.SetVar("time", t)
+		s.SetVar("time", t)
 	} else if line == "" {
 		t := time.Now().Format(time.RFC3339)
-		if !cmd.SilentResult() {
+		if !s.SilentResult() {
 			fmt.Println(t)
 		}
 
-		cmd.SetVar("time", t)
+		s.SetVar("time", t)
 	} else {
 		if t, err := time.Parse(time.RFC3339, line); err != nil {
 			fmt.Println("invalid start time")
 		} else {
 			d := time.Since(t).Round(time.Millisecond)
-			if !cmd.SilentResult() {
+			if !s.SilentResult() {
 				fmt.Println(d)
 			}
-			cmd.SetVar("elapsed", d.Seconds())
+			s.SetVar("elapsed", d.Seconds())
 		}
 	}
 
@@ -673,40 +778,44 @@ func (cmd *Cmd) command_output(line string) (stop bool) {
 	return
 }
 
-func (cmd *Cmd) command_exit(line string) (stop bool) {
-	if !cmd.SilentResult() {
+func (cmd *Cmd) command_exit(s *Session, line string) (stop bool) {
+	if !s.SilentResult() && !s.ctx.Forked() {
 		fmt.Println("goodbye!")
 	}
+
+	s.ctx.Flow = internal.FlowExit
 	return true
 }
 
 // This method executes one command
-func (cmd *Cmd) oneCmd(line string) (stop bool) {
+func (cmd *Cmd) oneCmd(s *Session, line string) (stop bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			/*
-			   if !cmd.SilentResult() {
+			   if !s.SilentResult() {
 			       fmt.Println("recovered:", r)
 			   }
 			*/
 
-			stop = cmd.Recover(r)
+			if stop = cmd.Recover(r); stop {
+				s.ctx.Flow = internal.FlowExit
+			}
 		}
 	}()
 
-	if cmd.GetBoolVar("timing") {
+	if s.GetBoolVar("timing") {
 		start := time.Now()
 		defer func() {
 			d := time.Since(start).Truncate(time.Millisecond)
-			cmd.SetVar("elapsed", d.Seconds())
+			s.SetVar("elapsed", d.Seconds())
 
-			if !cmd.SilentResult() {
+			if !s.SilentResult() {
 				fmt.Println("Elapsed:", d)
 			}
 		}()
 	}
 
-	if cmd.GetBoolVar("echo") {
+	if s.GetBoolVar("echo") {
 		fmt.Println(cmd.GetPrompt(false), line)
 	}
 
@@ -725,7 +834,12 @@ func (cmd *Cmd) oneCmd(line string) (stop bool) {
 	}
 
 	if command, ok := cmd.Commands[cname]; ok {
-		stop = command.Call(params)
+		// use command.Name, because cname could be an alias
+		if call, ok := cmd.sessionCalls[command.Name]; ok {
+			stop = call(s, params)
+		} else {
+			stop = command.Call(params)
+		}
 	} else {
 		cmd.Default(line)
 	}
@@ -778,13 +892,15 @@ func (cmd *Cmd) CmdLoop() {
 		}
 	}()
 
-	cmd.runLoop(true)
+	cmd.main.runLoop(true)
 }
 
-func (cmd *Cmd) runLoop(mainLoop bool) (stop bool) {
+func (s *Session) runLoop(mainLoop bool) (stop bool) {
+	cmd := s.cmd
+
 	// loop until ReadLine returns nil (signalling EOF)
 	for {
-		line, err := cmd.context.ReadLine(cmd.GetPrompt(false), cmd.GetPrompt(true))
+		line, err := s.ctx.ReadLine(cmd.GetPrompt(false), cmd.GetPrompt(true))
 		if err != nil {
 			if err != io.EOF {
 				fmt.Println(err)
@@ -799,17 +915,23 @@ func (cmd *Cmd) runLoop(mainLoop bool) (stop bool) {
 
 		if mainLoop {
 			cmd.setInterrupted(false)
-			cmd.context.UpdateHistory(line) // allow user to recall this line
+			s.ctx.UpdateHistory(line) // allow user to recall this line
 		}
 
-		m, _ := cmd.context.TerminalMode()
-		//interactive := err == nil
+		var m liner.ModeApplier
+		if !s.ctx.Forked() { // the terminal belongs to the main session
+			m, _ = s.ctx.TerminalMode()
+		}
 
 		cmd.PreCmd(line)
-		stop = cmd.OneCmd(line)
-		stop = cmd.PostCmd(line, stop) || (mainLoop == false && cmd.Interrupted())
+		stop = s.OneCmd(line)
+		stop = cmd.PostCmd(line, stop)
+		if !stop {
+			s.ctx.Flow = internal.FlowNone // PostCmd can decide to continue
+			stop = !mainLoop && cmd.Interrupted()
+		}
 
-		cmd.context.RestoreMode(m)
+		s.ctx.RestoreMode(m)
 		if stop {
 			break
 		}
@@ -818,83 +940,53 @@ func (cmd *Cmd) runLoop(mainLoop bool) (stop bool) {
 	return
 }
 
-// RunBlock runs a block of code.
-//
-// Note: this is public because it's needed by the ControlFlow plugin (and can't be in interal
-// because of circular dependencies). It shouldn't be used by end-user applications.
+// The following methods operate on the main session.
+// Commands that can be executed via "go" should use the ones in Session (see AddSession).
+
+// RunBlock runs a block of code in the main session (see Session.RunBlock)
 func (cmd *Cmd) RunBlock(name string, body []string, args []string, newscope bool) (stop bool) {
-	if args != nil {
-		args = append([]string{name}, args...)
-	}
-
-	prev := cmd.context.ScanBlock(body)
-	if newscope {
-		cmd.context.PushScope(nil, args)
-	}
-	shouldStop := cmd.runLoop(false)
-	if newscope {
-		cmd.context.PopScope()
-	}
-	cmd.context.SetScanner(prev)
-
-	if name == "" { // if stop is called in an unamed block (i.e. not a function) we should really stop
-		stop = shouldStop
-	}
-
-	return
+	return cmd.main.RunBlock(name, body, args, newscope)
 }
 
-// SetVar sets a variable in the current scope
+// SetVar sets a variable in the current function (or a global variable, outside of functions)
 func (cmd *Cmd) SetVar(k string, v interface{}) {
-	cmd.context.SetVar(k, v, internal.LocalScope)
+	cmd.main.SetVar(k, v)
 }
 
-// UpdateVar allows to atomically change the valua of a variable. The `update` callback receives the
+// UpdateVar allows to atomically change the value of a variable. The `update` callback receives the
 // current value and should returns the new value.
 func (cmd *Cmd) UpdateVar(k string, update func(string) interface{}) string {
-	return cmd.context.UpdateVar(k, internal.LocalScope, update)
+	return cmd.main.UpdateVar(k, update)
 }
 
-// UnsetVar removes a variable from the current scope
+// UnsetVar removes a variable from the current function
 func (cmd *Cmd) UnsetVar(k string) {
-	cmd.context.UnsetVar(k, internal.LocalScope)
+	cmd.main.UnsetVar(k)
 }
 
-// ChangeVar sets a variable in the current scope
+// ChangeVar sets a variable in the current function
 // and calls the OnChange method
 func (cmd *Cmd) ChangeVar(k string, v interface{}) {
-	var oldv interface{} = NoVar
-	if cur, ok := cmd.context.GetVar(k); ok {
-		oldv = cur
-	}
-	if newv := cmd.OnChange(k, oldv, v); newv == NoVar {
-		cmd.context.UnsetVar(k, internal.LocalScope)
-	} else {
-		cmd.context.SetVar(k, newv, internal.LocalScope)
-	}
+	cmd.main.ChangeVar(k, v)
 }
 
 // GetVar return the value of the specified variable from the closest scope
 func (cmd *Cmd) GetVar(k string) (string, bool) {
-	return cmd.context.GetVar(k)
+	return cmd.main.GetVar(k)
 }
 
 // GetBoolVar returns the value of the variable as boolean
 func (cmd *Cmd) GetBoolVar(name string) (val bool) {
-	sval, _ := cmd.context.GetVar(name)
-	val, _ = strconv.ParseBool(sval)
-	return
+	return cmd.main.GetBoolVar(name)
 }
 
 // GetIntVar returns the value of the variable as int
 func (cmd *Cmd) GetIntVar(name string) (val int) {
-	sval, _ := cmd.context.GetVar(name)
-	val, _ = strconv.Atoi(sval)
-	return
+	return cmd.main.GetIntVar(name)
 }
 
 // SilentResult returns true if the command should be silent
 // (not print results to the console, but only store in return variable)
 func (cmd *Cmd) SilentResult() bool {
-	return cmd.GetBoolVar("print") == false
+	return cmd.main.SilentResult()
 }

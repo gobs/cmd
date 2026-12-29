@@ -41,19 +41,108 @@ func (s Scope) String() string {
 	}
 }
 
-type Context struct {
-	line    *liner.State // interactive line reader
-	scanner BasicScanner // file based line reader
+// Flow describes why a command asked to stop.
+type Flow int
+
+const (
+	FlowNone   Flow = iota // plain "stop": leave the innermost function or loop
+	FlowBreak              // leave the innermost loop
+	FlowReturn             // leave the current function (or script)
+	FlowExit               // terminate the program (or the goroutine)
+)
+
+// scope is one level of variables.
+//
+// Function scopes own the variables that are set while they are active. Block scopes
+// (loops) only own the variables explicitly created with SetBlockVar.
+type scope struct {
+	vars     Arguments
+	function bool
+}
+
+// shared is the state common to all the contexts created from the same root.
+// Its mutex also protects the variables in all scopes.
+type shared struct {
+	line *liner.State // interactive line reader
 
 	historyFile string
 	hasHistory  bool
-	scopes      []Arguments
+
+	blockCommands map[string]bool // commands that can be followed by a { block }
 
 	sync.Mutex
 }
 
+// Context is the state of one flow of execution. Each goroutine has its own (see Fork):
+// only the global variables and the terminal are shared.
+type Context struct {
+	*shared
+
+	scanner BasicScanner // current source of lines
+	scopes  []*scope     // scopes[0] is the (shared) global scope
+	forked  bool
+
+	// These are only accessed by the goroutine that owns the context.
+	Flow  Flow // reason for the current stop request
+	Loops int  // number of active loops in the current function
+	Funcs int  // number of active functions and scripts
+}
+
 func NewContext() *Context {
-	return &Context{}
+	return &Context{shared: &shared{blockCommands: map[string]bool{}}}
+}
+
+// Fork creates the context for a new goroutine, that will read its input from lines.
+//
+// The new context shares the global variables, gets a copy of all the other variables
+// and has its own function scope, so that new variables are private to the goroutine.
+func (ctx *Context) Fork(lines []string) *Context {
+	ctx.Lock()
+	defer ctx.Unlock()
+
+	forked := &Context{shared: ctx.shared, scanner: &ScanLines{lines: lines}, forked: true}
+
+	for i, sc := range ctx.scopes {
+		if i > 0 {
+			vars := make(Arguments, len(sc.vars))
+			for k, v := range sc.vars {
+				vars[k] = v
+			}
+			sc = &scope{vars: vars, function: sc.function}
+		}
+		forked.scopes = append(forked.scopes, sc)
+	}
+
+	forked.scopes = append(forked.scopes, &scope{vars: Arguments{}, function: true})
+	return forked
+}
+
+// Forked returns true if this context was created by Fork
+func (ctx *Context) Forked() bool {
+	return ctx.forked
+}
+
+// AddBlockCommands registers the commands that can be followed by a { block }
+func (ctx *Context) AddBlockCommands(names ...string) {
+	ctx.Lock()
+	defer ctx.Unlock()
+
+	for _, name := range names {
+		ctx.blockCommands[name] = true
+	}
+}
+
+// StartsBlock returns true if the command line is followed by a { block }
+func (ctx *Context) StartsBlock(line string) bool {
+	if !strings.HasSuffix(line, "{") {
+		return false
+	}
+
+	ctx.Lock()
+	defer ctx.Unlock()
+
+	name, _, _ := strings.Cut(line, " ")
+	return ctx.blockCommands[name]
 }
 
 func (ctx *Context) StartLiner(history string) {
@@ -134,28 +223,31 @@ func (ctx *Context) writeHistoryFile() {
 	}
 }
 
-// PushScope pushes a new scope for variables, with the associated dvalues
+// PushScope pushes a new function scope for variables, with the associated values
 func (ctx *Context) PushScope(vars map[string]string, args []string) {
-	ctx.Lock()
-	defer ctx.Unlock()
-
-	scope := make(Arguments)
+	values := make(Arguments)
 
 	for k, v := range vars {
-		scope[k] = v
-	}
-
-	for i, v := range args {
-		k := strconv.Itoa(i)
-		scope[k] = v
+		values[k] = v
 	}
 
 	if args != nil {
-		scope["*"] = strings.Join(args[1:], " ") // all args
-		scope["#"] = strconv.Itoa(len(args[1:])) // args[0] is the function name
+		values["0"] = args[0] // args[0] is the function name
+		setArgs(values, args[1:])
 	}
 
-	ctx.scopes = append(ctx.scopes, scope)
+	ctx.Lock()
+	defer ctx.Unlock()
+
+	ctx.scopes = append(ctx.scopes, &scope{vars: values, function: true})
+}
+
+// PushBlockScope pushes a new block scope, for the variables created with SetBlockVar
+func (ctx *Context) PushBlockScope() {
+	ctx.Lock()
+	defer ctx.Unlock()
+
+	ctx.scopes = append(ctx.scopes, &scope{vars: Arguments{}})
 }
 
 // PopScope removes the current scope, restoring the previous one
@@ -171,60 +263,72 @@ func (ctx *Context) PopScope() {
 	ctx.scopes = ctx.scopes[:l-1]
 }
 
-// GetScope returns the variable sets for the specified scope
-func (ctx *Context) GetScope(scope Scope) Arguments {
-	ctx.Lock()
-	defer ctx.Unlock()
+// functionScope returns the index of the function (or global) scope that contains scope i
+func (ctx *Context) functionScope(i int) int {
+	for i > 0 && !ctx.scopes[i].function {
+		i--
+	}
 
-	i := len(ctx.scopes) - 1 // index of local scope
-	if i < 0 {
+	return i
+}
+
+// findScope returns the index of the scope where the variable should be accessed,
+// and if the variable is already defined there.
+//
+// LocalScope is the current function, including its blocks. ParentScope is the caller
+// of the current function, including its blocks.
+func (ctx *Context) findScope(k string, where Scope) (int, bool) {
+	start := len(ctx.scopes) - 1
+	if start < 0 {
 		panic("no scopes")
 	}
 
-	switch scope {
+	switch where {
 	case GlobalScope:
-		i = 0 // index of global scope
+		start = 0
 
 	case ParentScope:
-		if i > 0 {
-			i -= 1 // index of parent scope
+		if start = ctx.functionScope(start); start > 0 {
+			start--
 		}
 	}
 
-	return ctx.scopes[i]
+	end := ctx.functionScope(start)
+	for i := start; i >= end; i-- {
+		if _, ok := ctx.scopes[i].vars[k]; ok {
+			return i, true
+		}
+	}
+
+	return end, false
 }
 
 // SetVar sets a variable in the current, parent or global scope
-func (ctx *Context) SetVar(k string, v interface{}, scope Scope) {
+func (ctx *Context) SetVar(k string, v interface{}, where Scope) {
 	ctx.Lock()
 	defer ctx.Unlock()
 
-	ctx.setVar(k, v, scope)
+	i, _ := ctx.findScope(k, where)
+	ctx.scopes[i].vars[k] = toString(v)
 }
 
-// UnsetVar removes a variable from the current, parent or global scope
-func (ctx *Context) UnsetVar(k string, scope Scope) {
+// SetBlockVar sets a variable in the innermost scope, even if this is a block
+func (ctx *Context) SetBlockVar(k string, v interface{}) {
 	ctx.Lock()
 	defer ctx.Unlock()
 
-	i := len(ctx.scopes) - 1 // index of local scope
-	if i < 0 {
-		panic("no scopes")
-	}
+	ctx.scopes[len(ctx.scopes)-1].vars[k] = toString(v)
+}
 
-	switch scope {
-	case GlobalScope:
-		i = 0 // index of global scope
+// UnsetVar removes a variable from the current, parent or global scope.
+// It returns false if the variable is not defined there.
+func (ctx *Context) UnsetVar(k string, where Scope) bool {
+	ctx.Lock()
+	defer ctx.Unlock()
 
-	case ParentScope:
-		if i > 0 {
-			i -= 1 // index of parent scope
-		}
-	}
-
-	if _, ok := ctx.scopes[i][k]; ok {
-		delete(ctx.scopes[i], k)
-	}
+	i, ok := ctx.findScope(k, where)
+	delete(ctx.scopes[i].vars, k)
+	return ok
 }
 
 // GetVar return the value of the specified variable from the closest scope
@@ -235,69 +339,50 @@ func (ctx *Context) GetVar(k string) (string, bool) {
 	return ctx.getVar(k)
 }
 
-// UpdateVar allows to atomically change the valua of a variable. The `update` callback receives the
+// UpdateVar allows to atomically change the value of a variable. The `update` callback receives the
 // current value and should returns the new value.
-func (ctx *Context) UpdateVar(k string, scope Scope, update func(string) interface{}) string {
+//
+// If the variable is not defined in the current function, LocalScope starts from the visible value
+// (as "set name $name" would do). The other scopes start from an empty value.
+func (ctx *Context) UpdateVar(k string, where Scope, update func(string) interface{}) string {
 	ctx.Lock()
 	defer ctx.Unlock()
 
-	current, _ := ctx.getVar(k)
-	return ctx.setVar(k, update(current), scope)
+	i, ok := ctx.findScope(k, where)
+	current := ctx.scopes[i].vars[k]
+	if !ok && where != GlobalScope && where != ParentScope {
+		current, _ = ctx.getVar(k)
+	}
+
+	v := toString(update(current))
+	ctx.scopes[i].vars[k] = v
+	return v
 }
 
 // getVar return the value of the specified variable from the closest scope
 func (ctx *Context) getVar(k string) (string, bool) {
+	positional := isPositional(k)
+
 	for i := len(ctx.scopes) - 1; i >= 0; i-- {
-		if v, ok := ctx.scopes[i][k]; ok {
+		vars := ctx.scopes[i].vars
+		if v, ok := vars[k]; ok {
 			return v, true
+		}
+		if _, ok := vars["#"]; ok && positional {
+			break // don't return the arguments of the caller
 		}
 	}
 
 	return "", false
 }
 
-// setVar sets a variable in the current, parent or global scope
-func (ctx *Context) setVar(k string, v interface{}, scope Scope) string {
-	i := len(ctx.scopes) - 1 // index of local scope
-	if i < 0 {
-		panic("no scopes")
-	}
+// isPositional returns true for the names of function arguments: *, #, 0, 1...
+func isPositional(k string) bool {
+	return k == "*" || k == "#" || (k != "" && strings.Trim(k, "0123456789") == "")
+}
 
-	switch scope {
-	case GlobalScope:
-		i = 0 // index of global scope
-
-	case ParentScope:
-		save := i
-
-		for ; i > 0; i-- {
-			if _, ok := ctx.scopes[i][k]; ok { // find where the variable is defined
-				break
-			}
-		}
-
-		if i < 0 {
-			i = save
-		}
-	}
-
-	//
-	// here we should convert complex types to a meaningful
-	// string representation (i.e. json)
-	//
-
-	/*
-	   switch t := v.(type) {
-	   case Dict:
-	       ;
-
-	   case Array:
-	       ;
-	   }
-	*/
-
-	ctx.scopes[i][k] = fmt.Sprintf("%v", v)
-	return ctx.scopes[i][k]
+func toString(v interface{}) string {
+	return fmt.Sprintf("%v", v)
 }
 
 // GetAllVars return a copy of all variables available at the current scope
@@ -307,8 +392,16 @@ func (ctx *Context) GetAllVars() (all Arguments) {
 
 	all = Arguments{}
 
-	for _, scope := range ctx.scopes {
-		for k, v := range scope {
+	for _, sc := range ctx.scopes {
+		if _, ok := sc.vars["#"]; ok { // hide the arguments of the caller
+			for k := range all {
+				if isPositional(k) {
+					delete(all, k)
+				}
+			}
+		}
+
+		for k, v := range sc.vars {
 			all[k] = v
 		}
 	}
@@ -316,9 +409,9 @@ func (ctx *Context) GetAllVars() (all Arguments) {
 	return
 }
 
-// GetAllVars return a copy of all variables available at the current scope
+// GetVarNames return the sorted names of all variables available at the current scope
 func (ctx *Context) GetVarNames() (names []string) {
-	for name, _ := range ctx.GetAllVars() {
+	for name := range ctx.GetAllVars() {
 		names = append(names, name)
 	}
 
@@ -326,33 +419,45 @@ func (ctx *Context) GetVarNames() (names []string) {
 	return
 }
 
-func (ctx *Context) ShiftArgs(n int) {
-	vars := ctx.GetScope(LocalScope)
-	if _, ok := vars["#"]; !ok {
-		return // no arguments
+// setArgs sets the function arguments: 1, 2..., * and #
+func setArgs(vars Arguments, args []string) {
+	for i, v := range args {
+		vars[strconv.Itoa(i+1)] = v
 	}
 
-	nargs, _ := strconv.Atoi(vars["#"])
-	if n > nargs {
-		return // don't touch arguments
-	}
-
-	var args []string
-
-	for i := 1; i < nargs; i++ {
-		ki := strconv.Itoa(i)
-		kn := strconv.Itoa(i + n)
-
-		if i+n > nargs {
-			delete(vars, ki)
-		} else {
-			vars[ki] = vars[kn]
-			args = append(args, vars[kn])
-		}
-	}
-
-	vars["*"] = strings.Join(args, " ")
+	vars["*"] = strings.Join(args, " ") // all args
 	vars["#"] = strconv.Itoa(len(args))
+}
+
+// ShiftArgs removes the first n arguments of the current function
+func (ctx *Context) ShiftArgs(n int) {
+	ctx.Lock()
+	defer ctx.Unlock()
+
+	for i := len(ctx.scopes) - 1; i >= 0; i-- {
+		vars := ctx.scopes[i].vars
+		count, ok := vars["#"]
+		if !ok {
+			continue
+		}
+
+		nargs, _ := strconv.Atoi(count)
+		if n < 0 || n > nargs {
+			return // don't touch arguments
+		}
+
+		var args []string
+		for i := 1; i <= nargs; i++ {
+			k := strconv.Itoa(i)
+			if i > n {
+				args = append(args, vars[k])
+			}
+			delete(vars, k)
+		}
+
+		setArgs(vars, args)
+		return
+	}
 }
 
 // A basic scanner interface
@@ -503,41 +608,15 @@ func (ctx *Context) ReadBlock(body, next, cont string) ([]string, []string, erro
 		return nil, nil, fmt.Errorf("unexpected body and block")
 	}
 
-	opened := 1
-	var block1, block2 []string
-	var line string
-	var err error
-
-	for {
-
-		line, err = ctx.ReadLine(cont, cont)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "#") || line == "" {
-			block1 = append(block1, line)
-			continue
-		}
-
-		if strings.HasPrefix(line, "}") {
-			opened -= 1
-			if opened <= 0 { // close first block
-				break
-			}
-		}
-		if strings.HasSuffix(line, "{") {
-			opened += 1
-		}
-
-		block1 = append(block1, line)
+	block1, line, err := ctx.readBody(cont)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	line = strings.TrimPrefix(line, "}")
 	line = strings.TrimSpace(line)
 
-	if strings.HasPrefix(line, "#") || line == "" {
+	if isComment(line) {
 		return block1, nil, nil
 	}
 
@@ -549,38 +628,63 @@ func (ctx *Context) ReadBlock(body, next, cont string) ([]string, []string, erro
 	line = strings.TrimSpace(line)
 
 	if line != "{" {
-		return nil, nil, fmt.Errorf("expected }, got %q", line)
+		return nil, nil, fmt.Errorf("expected {, got %q", line)
 	}
 
-	opened = 1
-
-	for {
-
-		line, err = ctx.ReadLine(cont, cont)
-		if err != nil {
-			return nil, nil, err
-		}
-
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "#") || line == "" {
-			block2 = append(block2, line)
-			continue
-		}
-
-		if strings.HasPrefix(line, "}") {
-			opened -= 1
-			if opened <= 0 { // close second block
-				break
-			}
-		}
-		if strings.HasSuffix(line, "{") {
-			opened += 1
-		}
-
-		block2 = append(block2, line)
+	block2, _, err := ctx.readBody(cont)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	return block1, block2, nil
+}
+
+// isComment returns true if the line is empty or a comment
+func isComment(line string) bool {
+	return line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "//")
+}
+
+// readBody reads the body of a block, after the opening bracket.
+// It returns the lines in the block and the line with the closing bracket.
+func (ctx *Context) readBody(cont string) (body []string, last string, err error) {
+	opened := 1
+
+	for {
+		line, err := ctx.ReadLine(cont, cont)
+		if err != nil {
+			return nil, "", err
+		}
+
+		if !isComment(line) {
+			if strings.HasPrefix(line, "}") {
+				opened -= 1
+				if opened <= 0 {
+					return body, line, nil
+				}
+			}
+			if strings.HasSuffix(line, "{") {
+				opened += 1
+			}
+		}
+
+		body = append(body, line)
+	}
+}
+
+// ReadRawBlocks reads all the lines that belong to a block command, after the
+// opening bracket and including the closing one (and the "else" block, if there is one).
+func (ctx *Context) ReadRawBlocks(cont string) (lines []string, err error) {
+	for {
+		body, last, err := ctx.readBody(cont)
+		if err != nil {
+			return nil, err
+		}
+
+		lines = append(append(lines, body...), last)
+		if !strings.HasSuffix(last, "{") {
+			return lines, nil
+		}
+	}
 }
 
 func (ctx *Context) ResetTerminal() {
