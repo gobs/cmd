@@ -12,8 +12,9 @@ import (
 // Sessions share the global variables, but local variables, function arguments and the
 // lines being executed are private to the session.
 type Session struct {
-	cmd *Cmd
-	ctx *internal.Context
+	cmd    *Cmd
+	ctx    *internal.Context
+	locals map[local]any // see NewLocal
 }
 
 // SessionCommand describes a command that receives the Session it's running in.
@@ -55,9 +56,19 @@ func (s *Session) Context() *internal.Context {
 	return s.ctx
 }
 
+// Main returns true for the session of the command loop, and false for the ones started with "go"
+func (s *Session) Main() bool {
+	return s == s.cmd.main
+}
+
 // fork creates a new session for a goroutine, that will execute the specified lines
 func (s *Session) fork(lines []string) *Session {
-	return &Session{cmd: s.cmd, ctx: s.ctx.Fork(lines)}
+	child := &Session{cmd: s.cmd, ctx: s.ctx.Fork(lines), locals: make(map[local]any, len(s.locals))}
+	for l, v := range s.locals {
+		child.locals[l] = l.forkValue(v)
+	}
+
+	return child
 }
 
 // OneCmd executes one command in this session

@@ -142,6 +142,20 @@ instead of the ones in `Cmd` (that always use the variables of the main session)
               return
           }})
 
+Use `NewLocal` for any other state that commands can change (i.e. a client, or its settings). Each `go` command
+gets its own copy, made by the function passed to `NewLocal`:
+
+    client := cmd.NewLocal(commander, httpclient.NewHttpClient(url), (*httpclient.HttpClient).Clone)
+
+    commander.AddSession(cmd.SessionCommand{
+          Name: "header",
+          Help: `set a header for the next requests`,
+          Call: func(s *cmd.Session, line string) (stop bool) {
+              name, value, _ := strings.Cut(line, " ")
+              client.Get(s).Headers[name] = value
+              return
+          }})
+
 Conditional flow with `if` and `else` commands:
 
     if (condition) {

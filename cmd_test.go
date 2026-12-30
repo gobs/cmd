@@ -1,6 +1,9 @@
 package cmd_test
 
 import (
+	"fmt"
+	"maps"
+	"sync"
 	"testing"
 
 	"github.com/gobs/cmd"
@@ -106,4 +109,52 @@ func TestPluginResults(t *testing.T) {
 	// the results are private to the goroutine
 	run(c, "go --start", "go stats sum 10 20", "go --wait")
 	checkVar(t, c, "result", "6")
+}
+
+func TestLocal(t *testing.T) {
+	c := newCmd()
+
+	settings := cmd.NewLocal(c, map[string]string{"k": "main"}, maps.Clone[map[string]string])
+	current := cmd.NewLocal(c, 1, nil)
+
+	c.AddSession(cmd.SessionCommand{Name: "change", Call: func(s *cmd.Session, line string) bool {
+		settings.Get(s)["k"] = line
+		current.Set(s, len(line))
+		return false
+	}})
+	c.AddSession(cmd.SessionCommand{Name: "save", Call: func(s *cmd.Session, line string) bool {
+		c.OnChange(line, nil, fmt.Sprint(settings.Get(s)["k"], " ", current.Get(s), " ", s.Main()))
+		return false
+	}})
+
+	var lock sync.Mutex
+	saved := map[string]interface{}{}
+	c.OnChange = func(name string, _, v interface{}) interface{} {
+		lock.Lock()
+		defer lock.Unlock()
+		saved[name] = v
+		return v
+	}
+
+	run(c, "function nested go save nested")
+	run(c, "go --start",
+		"go change x", // doesn't affect the main session
+		"go save unchanged",
+		"go --wait",
+		"save main1",
+		"change main2",
+		"go --start", "go save inherited", "go nested", "go --wait",
+		"save main2")
+
+	for name, want := range map[string]string{
+		"unchanged": "main 1 false",
+		"main1":     "main 1 true",
+		"inherited": "main2 5 false",
+		"nested":    "main2 5 false",
+		"main2":     "main2 5 true",
+	} {
+		if saved[name] != want {
+			t.Errorf("%v: got %q, want %q", name, saved[name], want)
+		}
+	}
 }
